@@ -1,123 +1,220 @@
-from typing import Literal
-import ollama
-from pydantic import BaseModel
+import time
+from dotenv import load_dotenv
+from google import genai
+from google.genai import types
+from google.genai.errors import ClientError, ServerError
 from playwright.sync_api import sync_playwright
+from pydantic import BaseModel
 
-MODEL = "qwen2.5:3b"
+load_dotenv()
+client = genai.Client()
 
-class AgentAction(BaseModel):
-    action: Literal["click", "done"]
-    element_id: int      # ID of the element to click (-1 if done)
-    reasoning: str       # Short explanation of why
+CLOUD_MODELS = [
+    "gemini-4-hydrogen",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+]
+cached_model: str | None = None
 
-# Pierces Shadow DOM, filters out off-screen carousel slides, and marks selected options
-SCAN_VIEWPORT_JS = """
+
+class QuizDecision(BaseModel):
+    reasoning: str          # Analyze the current question OR final confirmation screen FIRST
+    click_ids: list[int]    # Element IDs to click in order
+    done: bool = False      # True once all questions and the final confirmation screen are submitted
+
+
+SCAN_DOM_JS = r"""
 () => {
-    const selectors = 'button, label, a, [role="button"]';
+    const selectors = 'button, label, [role="button"], [role="radio"], [role="checkbox"], input[type="radio"], input[type="checkbox"]';
     const items = [];
-    const visibleTexts = [];
+    const textChunks = [];
+    const vw = window.innerWidth || document.documentElement.clientWidth;
     let id = 1;
 
-    function isInViewport(el) {
+    function isInteractable(el) {
         if (el.closest('[aria-hidden="true"]')) return false;
         const style = window.getComputedStyle(el);
-        if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+        const isNativeCheck = el.matches('input[type="checkbox"], input[type="radio"]');
+
+        // Custom CSS checkboxes often hide the native <input> with opacity: 0
+        if (isNativeCheck) {
+            if (style.display === 'none' || style.visibility === 'hidden') return false;
+        } else {
+            if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+        }
 
         const rect = el.getBoundingClientRect();
-        if (rect.width === 0 || rect.height === 0) return false;
+        const box = (rect.width === 0 || rect.height === 0) && isNativeCheck && el.parentElement
+            ? el.parentElement.getBoundingClientRect()
+            : rect;
 
-        const cx = rect.left + rect.width / 2;
-        const cy = rect.top + rect.height / 2;
-        return (
-            cx >= 0 &&
-            cx <= (window.innerWidth || document.documentElement.clientWidth) &&
-            cy >= 0 &&
-            cy <= (window.innerHeight || document.documentElement.clientHeight)
-        );
+        if (box.width === 0 || box.height === 0) return false;
+        if (box.right <= 5 || box.left >= vw - 5) return false;
+        return true;
+    }
+
+    function getQuestionStem(el) {
+        let parent = el.parentElement;
+        while (parent && parent !== document.body) {
+            const cls = (parent.className || "").toString();
+            if (
+                (cls.includes('component') || cls.includes('mcq') || cls.includes('question') || cls.includes('assessment')) &&
+                !cls.includes('item') &&
+                !cls.includes('option') &&
+                !cls.includes('label')
+            ) {
+                const raw = (parent.innerText || "").replace(/\s+/g, ' ').trim();
+                if (raw.length > 25) {
+                    return ` [Context: ${raw.slice(0, 160)}...]`;
+                }
+            }
+            parent = parent.parentElement;
+        }
+        return "";
     }
 
     function walk(root) {
+        if (root.body && root.body.innerText) {
+            textChunks.push(root.body.innerText);
+        } else if (root.host && root.host.innerText) {
+            textChunks.push(root.host.innerText);
+        }
+
         const allNodes = root.querySelectorAll('*');
         for (const el of allNodes) {
+            if (el.hasAttribute('data-agent-id')) {
+                el.removeAttribute('data-agent-id');
+            }
             if (el.shadowRoot) {
                 walk(el.shadowRoot);
             }
+            if (!isInteractable(el)) continue;
 
-            if (!isInViewport(el)) continue;
-
-            // Grab direct visible text for question context
-            if (['P', 'H1', 'H2', 'H3', 'H4', 'LI', 'SPAN', 'DIV', 'LEGEND'].includes(el.tagName)) {
-                const directText = Array.from(el.childNodes)
-                    .filter(n => n.nodeType === Node.TEXT_NODE)
-                    .map(n => n.textContent.trim())
-                    .join(' ')
-                    .trim();
-                if (directText.length > 3) {
-                    visibleTexts.push(directText);
-                }
-            }
-
-            // Tag clean clickable elements
             if (el.matches(selectors)) {
-                const text = (el.innerText || el.getAttribute('aria-label') || '').trim();
+                if (el.tagName === 'INPUT' && el.closest('label')) continue;
+                if (el.tagName === 'DIV' && el.querySelector('label, input')) continue;
+
+                const isCheckable =
+                    el.matches('input[type="checkbox"], input[type="radio"], [role="checkbox"], [role="radio"]') ||
+                    (el.tagName === 'LABEL' && (el.querySelector('input') || el.getAttribute('for')));
+
+                let text = (el.innerText || el.getAttribute('aria-label') || el.value || '').replace(/\s+/g, ' ').trim();
+
+                // Grab sibling/parent label text for NetAcad's unlabeled final confirmation checkboxes
+                if ((!text || text === 'on') && isCheckable && el.parentElement) {
+                    text = (el.parentElement.innerText || '').replace(/\s+/g, ' ').trim();
+                }
                 if (!text) continue;
 
-                // Check if this label is linked to an already-checked radio/checkbox
-                let state = "";
-                if (el.tagName === 'LABEL') {
-                    const forId = el.getAttribute('for');
-                    const input = forId ? root.getElementById?.(forId) || document.getElementById(forId) : el.querySelector('input');
-                    if (input && input.checked) {
-                        state = " [SELECTED]";
-                    }
+                if (['Skip to main content', 'Open menu', 'Close', 'Accessibility', 'Skip All Question', 'Skip Question', 'Scroll Question strip left'].includes(text)) {
+                    continue;
                 }
 
+                let isChecked = false;
+                if (el.tagName === 'LABEL') {
+                    const forId = el.getAttribute('for');
+                    const input = forId
+                        ? (root.getElementById?.(forId) || document.getElementById(forId))
+                        : el.querySelector('input');
+                    if (input) isChecked = !!input.checked;
+                } else {
+                    isChecked = !!(el.checked || el.getAttribute('aria-checked') === 'true');
+                }
+
+                let state = "";
+                if (isChecked) {
+                    state = " [SELECTED]";
+                } else if (isCheckable) {
+                    state = " [UNCHECKED]";
+                }
+
+                const ctx = getQuestionStem(el);
                 el.setAttribute('data-agent-id', id);
-                items.push(`[${id}] <${el.tagName.toLowerCase()}> ${text.replace(/\\s+/g, ' ').slice(0, 140)}${state}`);
+                items.push(`[${id}] <${el.tagName.toLowerCase()}> "${text.slice(0, 180)}"${state}${ctx}`);
                 id++;
             }
         }
     }
 
     walk(document);
+    const fullText = textChunks.join('\n').replace(/\n{3,}/g, '\n\n').trim();
     return {
-        text: [...new Set(visibleTexts)].join('\\n'),
+        text: fullText,
         elements: items
     };
 }
 """
 
-def decide_action(page_text: str, elements: list[str], goal: str, history: list[str]) -> AgentAction:
-    history_text = "\n".join(history[-5:]) if history else "None yet."
+
+def decide_batch(page_text: str, elements: list[str], goal: str, history: list[str]) -> tuple[QuizDecision, str]:
+    global cached_model
+    history_text = "\n".join(history[-12:]) if history else "None yet."
     prompt = f"""
-You are a CCNA networking and browser automation agent.
+You are an expert CCNA networking and browser automation agent solving a Cisco NetAcad quiz.
 Goal: {goal}
 
 Recent Actions Already Taken:
 {history_text}
 
-Currently Visible Text on Screen:
-{page_text[:3500]}
+Visible Page Text:
+{page_text[:9000]}
 
-Clickable Elements on Screen:
-{chr(10).join(elements[:60])}
+Interactable Elements in Current View:
+{chr(10).join(elements[:100])}
 
-Rules:
-1. First, select the correct answer option by clicking its <label>.
-2. If the correct option is already [SELECTED] or you already clicked it in Recent Actions, click the Submit / Check button next.
-3. Never click the same element twice in a row.
-4. Do NOT click navigation links (like Skip or Scroll) unless asked.
-5. If the answer has been submitted and the task is complete, set action to "done" and element_id to -1.
+Strict Rules:
+1. Read the active question carefully—watch for Cisco "half-true" statements and words like NOT, EXCEPT, and "Choose two".
+2. Ignore unrelated CLI practice boxes higher up on the page unless the goal asks to complete them.
+3. For an unanswered question: return the correct option ID(s) AND the "Submit" button ID in `click_ids`.
+4. Once a question is submitted, move FORWARD only by clicking "Scroll Question strip right" or "Next" (NEVER go backward to earlier questions).
+5. FINAL CONFIRMATION / SUMMARY PAGE: If you see a final confirmation/acknowledgement checkbox ([UNCHECKED]) and a "Submit" / "Submit Assessment" / "Finish" button, click the [UNCHECKED] checkbox ID first AND the Submit button ID in `click_ids` (e.g. [4, 5]).
+6. COMPLETION: If the final confirmation Submit button was already clicked in Recent Actions, OR final quiz results/score (e.g. "You have completed", "Score", "%") are displayed, immediately set `done` to true and `click_ids` to [].
+7. NEVER click any element that previously FAILED or is already [SELECTED].
 """
-    response = ollama.chat(
-        model=MODEL,
-        messages=[{"role": "user", "content": prompt}],
-        format=AgentAction.model_json_schema(),
-    )
-    return AgentAction.model_validate_json(response["message"]["content"])
+    if cached_model:
+        candidates = [cached_model]
+    else:
+        candidates = list(CLOUD_MODELS)
+        try:
+            for m in client.models.list():
+                name = (m.name or "").replace("models/", "")
+                if "gemini" in name and not any(x in name for x in ("embedding", "imagen", "veo", "tts", "audio")) and name not in candidates:
+                    candidates.append(name)
+        except Exception:
+            pass
+
+    last_err = None
+    for model_name in candidates:
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=QuizDecision,
+                    temperature=0.0,
+                ),
+            )
+            cached_model = model_name
+            return QuizDecision.model_validate_json(response.text), model_name
+        except (ServerError, ClientError) as e:
+            if getattr(e, "code", None) in (404, 429, 503):
+                print(f"  -> {model_name} unavailable (HTTP {e.code}), trying next...")
+                last_err = e
+                continue
+            raise
+
+    raise RuntimeError(f"All Gemini models unavailable. Last error: {last_err}")
+
 
 def run_agent():
-    goal = input("What should the agent do? (e.g. 'Answer the networking question and click Submit'): ")
+    goal = input("Goal (press [Enter] for 'Solve all questions in the Check Your Understanding quiz'): ").strip()
+    if not goal:
+        goal = "Solve all questions in the Check Your Understanding quiz"
+
+    mode = input("Press [Enter] for Auto Mode, or type 'step' to confirm before clicking: ").strip().lower()
+    auto_mode = mode != "step"
     history = []
 
     with sync_playwright() as p:
@@ -125,53 +222,65 @@ def run_agent():
         page = browser.contexts[0].pages[0]
         print(f"\nConnected to: {page.title()}\n")
 
-        while True:
-            frames_to_check = [f for f in page.frames if f != page.main_frame]
-            frames_to_check.append(page.main_frame)
-
+        for turn in range(1, 18):
             best_frame = page.main_frame
             best_data = {"text": "", "elements": []}
+            best_score = -1
 
-            for frame in frames_to_check:
+            for frame in page.frames:
                 try:
-                    data = frame.evaluate(SCAN_VIEWPORT_JS)
-                    if len(data["elements"]) > 0:
+                    data = frame.evaluate(SCAN_DOM_JS)
+                    iframe_bonus = 500 if frame != page.main_frame else 0
+                    score = iframe_bonus + len(data["elements"]) * 10 + len(data["text"])
+                    if len(data["elements"]) > 0 and score > best_score:
+                        best_score = score
                         best_data = data
                         best_frame = frame
-                        break
                 except Exception:
                     continue
 
-            print(f"--- Found {len(best_data['elements'])} elements in viewport ---")
-            for el in best_data["elements"][:25]:
+            print(f"--- Turn {turn}: Extracted {len(best_data['elements'])} elements ---")
+            for el in best_data["elements"][:35]:
                 print(" ", el)
 
-            print("\nThinking...")
-            decision = decide_action(best_data["text"], best_data["elements"], goal, history)
+            decision, used_model = decide_batch(best_data["text"], best_data["elements"], goal, history)
+            print(f"\nReasoning ({used_model}):\n{decision.reasoning}\n")
+            print(f"Planned Clicks: {decision.click_ids} | Done: {decision.done}")
 
-            print(f"\nAI Decision: {decision.action} -> Element [{decision.element_id}]")
-            print(f"Reasoning:   {decision.reasoning}")
-
-            if decision.action == "done" or decision.element_id == -1:
+            if decision.done or not decision.click_ids:
                 print("\nAgent finished!")
                 break
 
-            confirm = input("\nPress [Enter] to click, or type 'q' to quit: ").strip().lower()
-            if confirm == "q":
-                break
+            if not auto_mode:
+                confirm = input("\nPress [Enter] to click, or 'q' to quit: ").strip().lower()
+                if confirm == "q":
+                    break
 
-            clicked_label = next(
-                (e for e in best_data["elements"] if e.startswith(f"[{decision.element_id}]")),
-                f"[{decision.element_id}]"
-            )
+            for eid in decision.click_ids:
+                clicked_label = next(
+                    (e for e in best_data["elements"] if e.startswith(f"[{eid}]")),
+                    f"[{eid}]"
+                )
+                locator = best_frame.locator(f'[data-agent-id="{eid}"]').first
+                try:
+                    locator.scroll_into_view_if_needed(timeout=2500)
+                    locator.click(timeout=2500)
+                    print(f"  Clicked -> {clicked_label}")
+                    history.append(f"Clicked {clicked_label}")
+                    time.sleep(0.4)
+                except Exception:
+                    # Fallback force-click for custom CSS checkboxes overlaid with pseudo-elements
+                    try:
+                        locator.click(force=True, timeout=2000)
+                        print(f"  Force-clicked -> {clicked_label}")
+                        history.append(f"Clicked {clicked_label}")
+                        time.sleep(0.4)
+                    except Exception as e:
+                        print(f"  Click failed on [{eid}]: {e}")
+                        history.append(f"FAILED to click {clicked_label} (do NOT click again)")
 
-            try:
-                best_frame.locator(f'[data-agent-id="{decision.element_id}"]').first.click(timeout=5000)
-                history.append(f"Clicked {clicked_label}")
-            except Exception as e:
-                print(f"Click failed: {e}")
+            page.wait_for_timeout(1200)
 
-            page.wait_for_timeout(1500)
 
 if __name__ == "__main__":
     run_agent()
